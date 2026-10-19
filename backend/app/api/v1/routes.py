@@ -1,15 +1,17 @@
 """Version 1 of the analyzer API."""
 import json
-import httpx
 import os
 import re
 import time
 from datetime import UTC, datetime
+
+import httpx
 from fastapi import APIRouter, HTTPException
 from google import genai
 from google.genai import types
 from google.genai.errors import ServerError
 from pydantic import BaseModel, Field
+
 from app.schemas import (
     AmbiguityCandidate,
     AmbiguityReference,
@@ -26,6 +28,7 @@ from app.schemas import (
     TextSpan,
     VaguenessResult,
 )
+
 router = APIRouter(tags=["requirement quality"])
 _task1_analyzer = None
 _task2_analyzer = None
