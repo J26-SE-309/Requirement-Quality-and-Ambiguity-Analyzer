@@ -6,7 +6,6 @@ These mutations are unlabeled candidates and require human review.
 
 import re
 
-
 SAFE_REPLACEMENTS = (
     (
         re.compile(r"\bshall be able to\b", re.IGNORECASE),

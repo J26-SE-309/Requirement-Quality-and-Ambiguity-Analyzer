@@ -1,6 +1,7 @@
 """Uncertainty statistics for scored candidate interpretations."""
 import math
 
+
 def candidate_competition(candidates: list[dict], score_key: str = 'combined_score',
                           temperature: float = 0.1) -> dict:
     if temperature <= 0:

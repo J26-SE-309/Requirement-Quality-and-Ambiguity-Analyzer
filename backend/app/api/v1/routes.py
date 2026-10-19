@@ -1,15 +1,15 @@
-
 """Version 1 of the analyzer API."""
-
 import json
+import httpx
 import os
+import re
+import time
 from datetime import UTC, datetime
-
 from fastapi import APIRouter, HTTPException
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 from pydantic import BaseModel, Field
-
 from app.schemas import (
     AmbiguityCandidate,
     AmbiguityReference,
@@ -26,42 +26,42 @@ from app.schemas import (
     TextSpan,
     VaguenessResult,
 )
-
 router = APIRouter(tags=["requirement quality"])
-
 _task1_analyzer = None
 _task2_analyzer = None
+_task3_analyzer = None
 
 
 def _get_task1_analyzer():
     """Load the Task 1 analyzer only when analysis is requested."""
     global _task1_analyzer
-
     if _task1_analyzer is None:
         from quality_ml.task1 import Task1QualityAnalyzer
-
         _task1_analyzer = Task1QualityAnalyzer()
-
     return _task1_analyzer
 
 
 def _get_task2_analyzer():
     """Load the Task 2 analyzer only when analysis is requested."""
     global _task2_analyzer
-
     if _task2_analyzer is None:
         from quality_ml.task2 import Task2AmbiguityAnalyzer
-
         _task2_analyzer = Task2AmbiguityAnalyzer()
-
     return _task2_analyzer
+
+
+def _get_task3_analyzer():
+    """Load the local EXP-04 stability model only for paired comparisons."""
+    global _task3_analyzer
+    if _task3_analyzer is None:
+        from quality_ml.task3 import Task3StabilityAnalyzer
+        _task3_analyzer = Task3StabilityAnalyzer()
+    return _task3_analyzer
 
 
 def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
     """Convert Task 2 output into the public API schema."""
-
     references = []
-
     for analysis in task2_result["references"]:
         candidates = [
             AmbiguityCandidate(
@@ -74,7 +74,6 @@ def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
             )
             for candidate in analysis["candidate_interpretations"]
         ]
-
         references.append(
             AmbiguityReference(
                 reference=analysis["reference"],
@@ -96,9 +95,7 @@ def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
                 competition_score=analysis["competition_score"],
             )
         )
-
     lexical_ambiguities = []
-
     for item in task2_result.get("lexical_ambiguities", []):
         lexical_candidates = [
             LexicalSenseCandidate(
@@ -109,7 +106,6 @@ def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
             )
             for candidate in item["candidate_senses"]
         ]
-
         lexical_ambiguities.append(
             LexicalAmbiguity(
                 term=item["term"],
@@ -124,13 +120,11 @@ def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
                 normalized_entropy=item["normalized_entropy"],
             )
         )
-
     ambiguous_spans = [
         reference.span
         for reference in references
         if reference.is_ambiguous
     ]
-
     return AmbiguityResult(
         is_ambiguous=task2_result["is_ambiguous"],
         score=task2_result["score"],
@@ -141,53 +135,79 @@ def _build_ambiguity_result(task2_result: dict) -> AmbiguityResult:
 
 
 def _analyse(requirement: RequirementIn) -> RequirementAnalysis:
-    """Run Task 1 and Task 2 analysis while keeping Task 3 as a placeholder."""
-
+    """Run Tasks 1 and 2, and Task 3 when modified text is supplied."""
     task1_result = _get_task1_analyzer().analyze(requirement.text)
     task2_result = _get_task2_analyzer().analyze(requirement.text)
-
     issues = [
         QualityIssue(
             type=issue["type"],
             message=issue["message"],
             terms=issue.get("terms", []),
         )
-        for issue in task1_result["issues"]
+        for issue in task1_result.get("issues", [])
     ]
-
-    missing_elements = task1_result["structural_completeness"][
-        "missing_elements"
+    # Describe only issues supported by the actual quality checks.
+    quality_label = task1_result["label"]
+    specific_issues = [
+        issue for issue in issues
+        if issue.type != "quality_defect"
     ]
-
-    vague_terms = task1_result.get("vague_terms", [])
-
-    if missing_elements:
+    if quality_label == "Good":
+        if specific_issues:
+            explanation = (
+                "This requirement passed the overall quality assessment, "
+                "but some wording may still benefit from review. "
+                "See the specific suggestions below."
+            )
+        else:
+            explanation = (
+                "This requirement passed the initial quality checks. "
+                "Confirm that it matches the intended behavior."
+            )
+    elif quality_label == "Needs Clarification":
+        if specific_issues:
+            explanation = (
+                "This requirement needs clarification. "
+                "The checks identified the concerns listed below, "
+                "along with suggested improvements."
+            )
+        else:
+            explanation = (
+                "This requirement needs clarification, but the checks "
+                "did not establish a specific reason. Review the wording "
+                "and expected behavior."
+            )
+    elif specific_issues:
         explanation = (
-            "The requirement needs additional information. "
-            "The following elements are missing: "
-            + ", ".join(missing_elements)
-            + "."
-        )
-    elif vague_terms:
-        explanation = (
-            "The requirement contains potentially vague wording: "
-            + ", ".join(f'"{term}"' for term in vague_terms)
-            + ". These terms should be replaced with specific, "
-            "measurable criteria where possible."
-        )
-    elif task1_result["model_label"] == "defect":
-        explanation = (
-            "The requirement may contain quality issues. "
-            "Consider reviewing it for clearer and more measurable wording."
+            "This requirement may need improvement. "
+            "The checks identified specific concerns and suggested "
+            "improvements below."
         )
     else:
         explanation = (
-            "The requirement is structurally complete and was assessed as "
-            "acceptable."
+            "This requirement was flagged for a possible quality concern, "
+            "but no specific missing detail or unclear word was identified. "
+            "Review whether its meaning is clear and testable. "
+            "A specific defect has not been confirmed."
         )
-
     ambiguity = _build_ambiguity_result(task2_result)
-
+    model_version = "task1-exp06-deberta-spacy+task2-exp04-minilm"
+    stability = StabilityResult(label="not_evaluated", score=None)
+    if requirement.modified_text is not None:
+        if not requirement.modified_text.strip():
+            raise HTTPException(
+                status_code=422,
+                detail="modified_text must not be blank.",
+            )
+        task3_result = _get_task3_analyzer().analyze(
+            requirement.text,
+            requirement.modified_text,
+        )
+        stability = StabilityResult(
+            label=task3_result["label"],
+            score=task3_result["score"],
+        )
+        model_version += "+task3-exp04-sbert"
     return RequirementAnalysis(
         requirement_id=requirement.requirement_id,
         quality=QualityResult(
@@ -197,16 +217,26 @@ def _analyse(requirement: RequirementIn) -> RequirementAnalysis:
         ),
         ambiguity=ambiguity,
         vagueness=VaguenessResult(
-            count=0,
-            terms=[],
+            count=len(task1_result.get("vague_terms", [])),
+            terms=[
+                TextSpan(start=match.start(),
+                         end=match.end(), text=match.group())
+                for term in task1_result.get("vague_terms", [])
+                for match in [
+                    re.search(
+                        rf"(?<!\w){re.escape(term)}(?!\w)",
+                        requirement.text,
+                        flags=re.IGNORECASE,
+                    )
+                ]
+                if match is not None
+            ],
         ),
-        stability=StabilityResult(
-            label="stable",
-            score=1.0,
-        ),
-        confidence=task1_result["score"],
+        stability=stability,
+        # Confidence of the predicted class, not the probability of 'ok'.
+        confidence=max(task1_result["model_probabilities"].values()),
         explanation=explanation,
-        model_version="task1-exp06-deberta-spacy+task2-exp04-minilm",
+        model_version=model_version,
         analysed_at=datetime.now(UTC),
     )
 
@@ -215,17 +245,13 @@ def _regenerate_with_gemini(
     requirement: RequirementRegenerationIn,
 ) -> str:
     """Rewrite a requirement using user-selected lexical meanings."""
-
     text = requirement.text
-
     # Validate every selected word before contacting Gemini.
     selections = sorted(
         requirement.lexical_choices,
         key=lambda item: item.start,
     )
-
     previous_end = 0
-
     for choice in selections:
         if (
             choice.start < previous_end
@@ -240,21 +266,16 @@ def _regenerate_with_gemini(
                     "Please analyze the current requirement again."
                 ),
             )
-
         previous_end = choice.end
-
     # No selected meanings: no AI request is necessary.
     if not selections:
         return text
-
     api_key = os.getenv("GEMINI_API_KEY")
-
     if not api_key:
         raise HTTPException(
             status_code=503,
             detail="Gemini API key is not configured.",
         )
-
     meanings = "\n".join(
         (
             f"- Word '{choice.term}' at characters "
@@ -263,7 +284,6 @@ def _regenerate_with_gemini(
         )
         for choice in selections
     )
-
     prompt = (
         "You are a software requirements clarification assistant.\n\n"
         "Rewrite the software requirement using ALL the lexical "
@@ -287,7 +307,6 @@ def _regenerate_with_gemini(
         f"Original requirement:\n{text}\n\n"
         f"Selected lexical meanings:\n{meanings}"
     )
-
     try:
         with genai.Client(api_key=api_key) as client:
             response = client.models.generate_content(
@@ -300,25 +319,186 @@ def _regenerate_with_gemini(
             )
     except Exception as exc:
         import traceback
-
         print("\n========== GEMINI API ERROR ==========", flush=True)
         traceback.print_exc()
         print("======================================\n", flush=True)
-
         raise HTTPException(
             status_code=502,
             detail="Gemini regeneration failed. Check the backend terminal for details.",
         ) from exc
-
     regenerated_text = (response.text or "").strip()
-
     if not regenerated_text:
         raise HTTPException(
             status_code=502,
             detail="Gemini returned an empty requirement. Please try again.",
         )
-
     return regenerated_text
+# Automatic Task 3 mutation testing is separate from the existing analysis API.
+# It does not alter Task 1, Task 2, or Gemini regeneration.
+
+
+class AutoStabilityIn(BaseModel):
+    requirement_id: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    max_mutations: int = Field(default=6, ge=1, le=8)
+
+
+class AutoMutationResult(BaseModel):
+    mutation_type: str
+    intended_effect: str
+    description: str
+    modified_text: str
+    stability: StabilityResult
+    similarity: float
+    # The original EXP-04 prediction, never replaced by rules.
+    model_label: str
+    # A separate controlled-edit assessment, if one is applicable.
+    rule_assisted_label: str | None = None
+    # True when the two assessments disagree.
+    model_rule_disagreement: bool = False
+
+
+class AutoStabilityOut(BaseModel):
+    requirement_id: str
+    original_text: str
+    model_version: str
+    threshold: float
+    mutations: list[AutoMutationResult]
+    total_mutations: int
+    stable_count: int
+    potentially_unstable_count: int
+
+
+def _verify_controlled_mutation(
+    original: str,
+    modified: str,
+    mutation_type: str,
+) -> str | None:
+    """Verify an exact, single controlled edit before using rule evidence.
+    A candidate paraphrase is not proof of semantic equivalence.
+    Unknown or mismatched edits receive no rule-assisted label.
+    """
+    original = original.strip()
+    modified = modified.strip()
+    if not original or original.casefold() == modified.casefold():
+        return None
+    if mutation_type in {"modal_paraphrase", "obligation_to_permission"}:
+        for match in re.finditer(r"\b(shall|must)\b", original, re.IGNORECASE):
+            if mutation_type == "modal_paraphrase":
+                replacement = (
+                    "must" if match.group().lower() == "shall" else "shall"
+                )
+                label = "stable"
+            else:
+                replacement = "may"
+                label = "potentially_unstable"
+            candidate = (
+                original[:match.start()] + replacement + original[match.end():]
+            )
+            if candidate.casefold() == modified.casefold():
+                return label
+    if mutation_type == "negation":
+        pattern = r"\b(shall|must)\b(?!\s+not\b)"
+        for match in re.finditer(pattern, original, re.IGNORECASE):
+            candidate = original[:match.end()] + " not" + \
+                original[match.end():]
+            if candidate.casefold() == modified.casefold():
+                return "potentially_unstable"
+    if mutation_type == "numeric_change":
+        pattern = r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])"
+        # Match the generator: it changes the first supported number only.
+        match = re.search(pattern, original)
+        if match:
+            value = float(match.group())
+            new_value = value + (1 if value == 0 else max(1, round(value)))
+            new_number = (
+                str(int(new_value)) if new_value.is_integer() else str(new_value)
+            )
+            candidate = (
+                original[:match.start()] + new_number + original[match.end():]
+            )
+            if candidate.casefold() == modified.casefold():
+                return "potentially_unstable"
+    if mutation_type == "boundary_reversal":
+        for word, replacement in (("at least", "at most"), ("at most", "at least")):
+            match = re.search(rf"\b{re.escape(word)}\b",
+                              original, re.IGNORECASE)
+            if match:
+                candidate = (
+                    original[:match.start()] + replacement +
+                    original[match.end():]
+                )
+                if candidate.casefold() == modified.casefold():
+                    return "potentially_unstable"
+                break
+    # action_paraphrase deliberately returns None: matching a dictionary
+    # substitution does not independently establish semantic equivalence.
+    return None
+
+
+@router.post("/stability/auto-analyze", response_model=AutoStabilityOut)
+def auto_analyze_stability(request: AutoStabilityIn) -> AutoStabilityOut:
+    """Return EXP-04 predictions alongside rule-assisted final decisions."""
+    from quality_ml.task3_mutations import generate_mutations
+    if not request.text.strip():
+        raise HTTPException(
+            status_code=422, detail="Requirement must not be blank.")
+    mutations = generate_mutations(request.text, request.max_mutations)
+    if not mutations:
+        # No supported controlled edits is a valid, unevaluated outcome.
+        # Do not load EXP-04 when there are no pairs to compare.
+        return AutoStabilityOut(
+            requirement_id=request.requirement_id,
+            original_text=request.text,
+            model_version="task3-exp04-sbert",
+            threshold=_get_task3_analyzer().threshold,
+            mutations=[],
+            total_mutations=0,
+            stable_count=0,
+            potentially_unstable_count=0,
+        )
+    analyzer = _get_task3_analyzer()
+    results = []
+    for mutation in mutations:
+        prediction = analyzer.analyze(request.text, mutation["modified_text"])
+        verified_label = _verify_controlled_mutation(
+            request.text,
+            mutation["modified_text"],
+            mutation["mutation_type"],
+        )
+        # Preserve the original EXP-04 prediction for independent evaluation.
+        # Use a rule only when the controlled edit was exactly verified.
+        model_label = prediction["label"]
+        final_label = verified_label if verified_label is not None else model_label
+        results.append(
+            AutoMutationResult(
+                **mutation,
+                stability=StabilityResult(
+                    label=final_label,
+                    # EXP-04 score remains a model score, not a calibrated
+                    # confidence in a rule-assisted final decision.
+                    score=prediction["score"],
+                ),
+                similarity=prediction["similarity"],
+                model_label=model_label,
+                rule_assisted_label=verified_label,
+                model_rule_disagreement=(
+                    verified_label is not None
+                    and verified_label != model_label
+                ),
+            )
+        )
+    stable_count = sum(item.stability.label == "stable" for item in results)
+    return AutoStabilityOut(
+        requirement_id=request.requirement_id,
+        original_text=request.text,
+        model_version="task3-exp04-sbert",
+        threshold=analyzer.threshold,
+        mutations=results,
+        total_mutations=len(results),
+        stable_count=stable_count,
+        potentially_unstable_count=len(results) - stable_count,
+    )
 
 
 @router.post(
@@ -349,9 +529,7 @@ def regenerate(
     requirement: RequirementRegenerationIn,
 ) -> RequirementRegenerationOut:
     """Regenerate a requirement using selected lexical meanings."""
-
     regenerated_text = _regenerate_with_gemini(requirement)
-
     return RequirementRegenerationOut(
         regenerated_text=regenerated_text,
     )
@@ -379,16 +557,16 @@ def suggest_lexical_meanings(
     requirement: LexicalSuggestionIn,
 ) -> LexicalSuggestionOut:
     """Suggest existing WordNet senses using context, without changing EXP-04 scores."""
+    print("[LEXICAL] Starting Task 2 analysis", flush=True)
     task2_result = _get_task2_analyzer().analyze(requirement.text)
+    print("[LEXICAL] Task 2 analysis completed", flush=True)
     items = task2_result.get("lexical_ambiguities", [])
     if not items:
         return LexicalSuggestionOut(suggestions=[])
-
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
             status_code=503, detail="Gemini API key is not configured.")
-
     candidates = [
         {
             "term": item["term"],
@@ -426,22 +604,60 @@ def suggest_lexical_meanings(
         f"Requirement: {json.dumps(requirement.text)}\n"
         f"Candidates: {json.dumps(candidates, ensure_ascii=False)}"
     )
-
     try:
-        with genai.Client(api_key=api_key) as client:
-            response = client.models.generate_content(
-                model="gemini-3.1-flash-lite",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0,
-                    max_output_tokens=2048,
-                    response_mime_type="application/json",
-                ),
-            )
+        # The SDK may already retry internally. Add only two bounded retries
+        # for temporary Gemini 503 overload errors.
+        for attempt in range(3):
+            try:
+                print(
+                    f"[LEXICAL] Calling Gemini, attempt {attempt + 1}", flush=True)
+                with genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(
+                        timeout=15000,
+                        retry_options=types.HttpRetryOptions(
+                            attempts=1,
+                        ),
+                    ),
+                ) as client:
+                    response = client.models.generate_content(
+                        model="gemini-3.1-flash-lite",
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            temperature=0,
+                            max_output_tokens=2048,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                print("[LEXICAL] Gemini response received", flush=True)
+                break
+            except ServerError as exc:
+                if exc.code != 503 or attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
         data = json.loads(response.text or "{}")
         raw = data.get("suggestions", [])
         if not isinstance(raw, list):
             raise ValueError("Invalid suggestions format")
+    except ServerError as exc:
+        import traceback
+        traceback.print_exc()
+        if exc.code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Gemini is temporarily busy. "
+                    "Please try lexical analysis again shortly."
+                ),
+            ) from exc
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini lexical suggestions are temporarily unavailable.",
+        ) from exc
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -449,13 +665,11 @@ def suggest_lexical_meanings(
             status_code=502,
             detail="Gemini lexical suggestions failed. Check the backend terminal.",
         ) from exc
-
     # Never trust generated IDs or offsets: accept only known occurrences/senses.
     valid = {}
     for item in candidates:
         key = (item["start"], item["end"])
         valid[key] = {sense["sense"] for sense in item["senses"]}
-
     chosen = {}
     for suggestion in raw:
         if not isinstance(suggestion, dict):
@@ -467,7 +681,6 @@ def suggest_lexical_meanings(
         key = (start, end)
         if key not in valid or (sense is not None and sense not in valid[key]):
             continue
-
         plausible = suggestion.get("plausible_senses", [])
         if not isinstance(plausible, list):
             plausible = []
@@ -480,7 +693,6 @@ def suggest_lexical_meanings(
         if not isinstance(reason, str):
             reason = ""
         chosen[key] = (sense, ambiguous, reason[:400])
-
     return LexicalSuggestionOut(
         suggestions=[
             LexicalSuggestion(

@@ -1,10 +1,12 @@
-
 """WordNet sense competition: no new model training or lexical trigger lists."""
 
 from nltk.corpus import wordnet as wn
 
-from .semantic_similarity import load_embedding_model
 from .competition import candidate_competition
+from .semantic_similarity import load_embedding_model
+
+# Preload WordNet before lexical analysis.
+wn.ensure_loaded()
 
 
 POS_MAP = {

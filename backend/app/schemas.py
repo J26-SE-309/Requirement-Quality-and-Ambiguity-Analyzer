@@ -15,6 +15,7 @@ class RequirementIn(BaseModel):
     requirement_id: str
     project_id: str | None = None
     text: str = Field(min_length=1)
+    modified_text: str | None = Field(default=None, min_length=1)
 
 
 class TextSpan(BaseModel):
@@ -108,11 +109,20 @@ class VaguenessResult(BaseModel):
 
 
 class StabilityResult(BaseModel):
-    label: Literal["stable", "potentially_unstable"]
-    score: float = Field(
+    label: Literal[
+        "stable",
+        "potentially_unstable",
+        "not_evaluated",
+    ]
+    score: float | None = Field(
+        default=None,
         ge=0,
         le=1,
-        description="1 = interpretation fully stable under rewording",
+        description=(
+            "Cosine similarity scaled to [0, 1], "
+            "or null when stability was not evaluated. "
+            "Not a calibrated probability."
+        ),
     )
 
 

@@ -17,7 +17,6 @@ from quality_ml.stability_mutations import (
     mutate_vague_term,
 )
 
-
 REQUIRED_COLUMNS = {
     "requirement_id",
     "requirement_text",

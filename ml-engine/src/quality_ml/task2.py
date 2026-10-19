@@ -3,41 +3,23 @@
 from typing import ClassVar
 
 from quality_ml.ambiguity_checks import (
-
     NLP,
-
     find_reference_expressions,
-
     get_ambiguity_signals,
-
 )
-
 from quality_ml.competition import candidate_competition
-
-from quality_ml.lexical_ambiguity import analyze_word_senses
-
 from quality_ml.interpretations import generate_interpretations
-
+from quality_ml.lexical_ambiguity import analyze_word_senses
 from quality_ml.ranking import (
-
     calculate_combined_score,
-
     calculate_linguistic_ranking_score,
-
     calculate_proximity_score,
-
     calculate_recency_score,
-
     calculate_syntactic_score,
-
 )
-
 from quality_ml.semantic_similarity import (
-
     rank_candidates,
-
     similarity_gap,
-
 )
 
 

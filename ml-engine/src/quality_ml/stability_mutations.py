@@ -1,7 +1,9 @@
 """Controlled requirement mutations for Task 3 stability analysis."""
 import re
 from decimal import Decimal, InvalidOperation
+
 import spacy
+
 # --------------------------------------------------
 # Shared helpers
 # --------------------------------------------------
@@ -192,16 +194,18 @@ def _is_unsafe_condition_candidate(candidate, doc) -> bool:
     ):
         return True
     # Avoid changing active/inactive noun modifiers.
-    if candidate.lower_ in {"active", "inactive"}:
-        if candidate.dep_ in {"amod", "compound"}:
-            return True
+    if (
+        candidate.lower_ in {"active", "inactive"}
+        and candidate.dep_ in {"amod", "compound"}
+    ):
+        return True
     # Avoid connected/disconnected followed by "to".
-    if candidate.lower_ in {"connected", "disconnected"}:
-        if (
-            candidate.i + 1 < len(doc)
-            and doc[candidate.i + 1].lower_ == "to"
-        ):
-            return True
+    if (
+        candidate.lower_ in {"connected", "disconnected"}
+        and candidate.i + 1 < len(doc)
+        and doc[candidate.i + 1].lower_ == "to"
+    ):
+        return True
     # Protect named user-interface menu commands.
     if candidate.lower_ in {"open", "closed"}:
         for match in MENU_OPTION_PATTERN.finditer(doc.text):
@@ -229,12 +233,14 @@ def mutate_condition_scope(text: str) -> dict | None:
             continue
         if marker.dep_ != "mark":
             continue
-        if marker.lower_ == "provided":
-            if (
+        if (
+            marker.lower_ == "provided"
+            and (
                 marker.i + 1 >= len(doc)
                 or doc[marker.i + 1].lower_ != "that"
-            ):
-                continue
+            )
+        ):
+            continue
         predicate = marker.head
         if predicate.dep_ != "advcl":
             continue
@@ -259,7 +265,6 @@ def mutate_condition_scope(text: str) -> dict | None:
                 continue
             if candidate.i == marker.i:
                 continue
-
             # Avoid reversing a state repeated elsewhere in the requirement.
             repeated_state = sum(
                 token.lower_ == candidate.lower_
@@ -267,7 +272,6 @@ def mutate_condition_scope(text: str) -> dict | None:
             )
             if repeated_state > 1:
                 continue
-
             # Avoid conflicts with a separately described unsuccessful outcome.
             if (
                 candidate.lower_ == "successful"
@@ -415,7 +419,7 @@ def mutate_numeric_capacity(text: str) -> dict | None:
         return None
     if not value.is_finite() or value <= 0:
         return None
-    new_value = value * Decimal("2")
+    new_value = value * Decimal(2)
     # Check the unit immediately after the matched number.
     suffix = text[match.end(1):]
     # FIX: "%" is a non-word character, so it must not
@@ -439,7 +443,7 @@ def mutate_numeric_capacity(text: str) -> dict | None:
     # Avoid changing one numeric value when the same number
     # appears elsewhere in the requirement.
     number_pattern = re.compile(
-        rf"(?<![\w.]){re.escape(original_number)}(?![\w.])"
+        rf"(?\<![\w.]){re.escape(original_number)}(?![\w.])"
     )
     if len(number_pattern.findall(text)) > 1:
         return None
