@@ -11,6 +11,11 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+# ---------------------------------------------------------------------
+# Requirement input
+# ---------------------------------------------------------------------
+
+
 class RequirementIn(BaseModel):
     requirement_id: str
     project_id: str | None = None
@@ -18,10 +23,20 @@ class RequirementIn(BaseModel):
     modified_text: str | None = Field(default=None, min_length=1)
 
 
+# ---------------------------------------------------------------------
+# Common text span
+# ---------------------------------------------------------------------
+
+
 class TextSpan(BaseModel):
     start: int = Field(ge=0)
     end: int = Field(ge=0)
     text: str
+
+
+# ---------------------------------------------------------------------
+# Task 1: Requirement quality analysis
+# ---------------------------------------------------------------------
 
 
 class QualityIssue(BaseModel):
@@ -33,13 +48,22 @@ class QualityIssue(BaseModel):
     )
     message: str
     span: TextSpan | None = None
-    terms: list[str] = []
+    terms: list[str] = Field(default_factory=list)
 
 
 class QualityResult(BaseModel):
     label: str = Field(description="Overall quality category")
-    score: float = Field(ge=0, le=1, description="1 = high quality")
-    issues: list[QualityIssue] = []
+    score: float = Field(
+        ge=0,
+        le=1,
+        description="1 = high quality",
+    )
+    issues: list[QualityIssue] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------
+# Task 2: Referential and lexical ambiguity analysis
+# ---------------------------------------------------------------------
 
 
 class AmbiguityCandidate(BaseModel):
@@ -53,18 +77,25 @@ class AmbiguityCandidate(BaseModel):
 
 class AmbiguityReference(BaseModel):
     reference: str
+
     reference_kind: Literal[
         "pronoun",
         "demonstrative",
         "relative",
     ]
+
     position: int = Field(ge=0)
     span: TextSpan
     linguistic: dict[str, str | int | None]
+
     candidate_count: int = Field(ge=0)
     is_ambiguous: bool
     signals: dict[str, bool]
-    candidate_interpretations: list[AmbiguityCandidate] = []
+
+    candidate_interpretations: list[AmbiguityCandidate] = Field(
+        default_factory=list
+    )
+
     similarity_gap: float = Field(ge=0, le=1)
     best_candidate: str | None = None
     confidence: float = Field(ge=0, le=1)
@@ -81,9 +112,14 @@ class LexicalSenseCandidate(BaseModel):
 class LexicalAmbiguity(BaseModel):
     term: str
     span: TextSpan
-    candidate_senses: list[LexicalSenseCandidate] = []
+
+    candidate_senses: list[LexicalSenseCandidate] = Field(
+        default_factory=list
+    )
+
     candidate_count: int = Field(ge=0)
     top2_margin: float | None = None
+
     normalized_entropy: float | None = Field(
         default=None,
         ge=0,
@@ -93,19 +129,34 @@ class LexicalAmbiguity(BaseModel):
 
 class AmbiguityResult(BaseModel):
     is_ambiguous: bool
+
     score: float = Field(
         ge=0,
         le=1,
         description="1 = highly ambiguous",
     )
-    spans: list[TextSpan] = []
-    references: list[AmbiguityReference] = []
-    lexical_ambiguities: list[LexicalAmbiguity] = []
+
+    spans: list[TextSpan] = Field(default_factory=list)
+    references: list[AmbiguityReference] = Field(default_factory=list)
+
+    lexical_ambiguities: list[LexicalAmbiguity] = Field(
+        default_factory=list
+    )
+
+
+# ---------------------------------------------------------------------
+# Task 1: Vagueness analysis
+# ---------------------------------------------------------------------
 
 
 class VaguenessResult(BaseModel):
     count: int = Field(ge=0)
-    terms: list[TextSpan] = []
+    terms: list[TextSpan] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------
+# Task 3: Interpretation stability analysis
+# ---------------------------------------------------------------------
 
 
 class StabilityResult(BaseModel):
@@ -114,6 +165,7 @@ class StabilityResult(BaseModel):
         "potentially_unstable",
         "not_evaluated",
     ]
+
     score: float | None = Field(
         default=None,
         ge=0,
@@ -126,16 +178,28 @@ class StabilityResult(BaseModel):
     )
 
 
+# ---------------------------------------------------------------------
+# Combined requirement analysis response
+# ---------------------------------------------------------------------
+
+
 class RequirementAnalysis(BaseModel):
     requirement_id: str
     quality: QualityResult
     ambiguity: AmbiguityResult
     vagueness: VaguenessResult
     stability: StabilityResult
+
     confidence: float = Field(ge=0, le=1)
+
     explanation: str
     model_version: str
     analysed_at: datetime
+
+
+# ---------------------------------------------------------------------
+# Gemini: Lexical meaning selection and regeneration
+# ---------------------------------------------------------------------
 
 
 class LexicalMeaningSelection(BaseModel):
@@ -151,6 +215,7 @@ class RequirementRegenerationIn(BaseModel):
     """Original requirement and the user's selected lexical meanings."""
 
     text: str = Field(min_length=1)
+
     lexical_choices: list[LexicalMeaningSelection] = Field(
         default_factory=list
     )
@@ -160,3 +225,53 @@ class RequirementRegenerationOut(BaseModel):
     """The regenerated requirement returned by the AI service."""
 
     regenerated_text: str
+
+
+# ---------------------------------------------------------------------
+# Gemini: Regenerated requirement meaning comparison
+# ---------------------------------------------------------------------
+
+
+class RegenerationComparisonIn(BaseModel):
+    """
+    Original and regenerated requirements for semantic comparison.
+
+    Gemini evaluates whether the regenerated requirement preserves
+    the original requirement's intended meaning.
+    """
+
+    original_text: str = Field(min_length=1)
+    regenerated_text: str = Field(min_length=1)
+
+
+class RegenerationComparisonOut(BaseModel):
+    """
+    Gemini's assessment of meaning preservation.
+
+    This is a semantic assessment, not a calibrated probability
+    or an EXP-04 SBERT similarity score.
+    """
+
+    decision: Literal[
+        "meaning_preserved",
+        "meaning_changed",
+        "needs_review",
+    ]
+
+    meaning_preserved: bool | None
+
+    explanation: str
+
+    changed_meaning: list[str] = Field(
+        default_factory=list
+    )
+
+    added_constraints: list[str] = Field(
+        default_factory=list
+    )
+
+    removed_information: list[str] = Field(
+        default_factory=list
+    )
+
+    recommendation: str

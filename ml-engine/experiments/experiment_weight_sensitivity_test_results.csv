@@ -1,0 +1,2 @@
+configuration,semantic_weight,proximity_weight,syntactic_weight,ranking_evaluated,top1,mrr
+W6_balanced,0.6,0.2,0.2,28,0.5714285714285714,0.7360119047619047
